@@ -1,8 +1,12 @@
 # Fork patches
 
-Applied on top of upstream `v1.9.0` by `.github/workflows/build-display-fw.yml`
-(display firmware only; the controller stays on stock v1.9.0).
+Applied on top of an upstream release tag by `.github/workflows/build-display-fw.yml`
+(display firmware only). Files are named `<name>-<tag>.patch`; the build applies
+every patch for the chosen base. **The base must match the controller's version**
+(display<->controller protocol: v1.9.0 = 5, v1.10.0 = 16), or the display shows
+"Version mismatch".
 
-- `display-wifi-ap-retry.patch` — boot WiFi wait 10 s -> 20 s; if it still times
-  out, run AP+STA and retry the saved network every 30 s (only while idle and with
-  nobody on the setup AP); once connected, drop the AP and continue as normal.
+- `display-wifi-ap-retry-*.patch` — boot WiFi wait 10 s -> 20 s; if it still times
+  out, keep the AP+STA fallback retrying the saved network every 30 s (only while
+  idle, with nobody on the setup AP and no wizard scan running); once connected,
+  drop the AP and continue as normal.

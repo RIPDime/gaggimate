@@ -1,15 +1,20 @@
-# Builds the GaggiMate *display* firmware from the upstream v1.9.0 release plus
-# the patches in patches/, and publishes the files needed for a USB flash
-# (firmware.bin @ 0x10000, boot_app0.bin @ 0xe000) as a GitHub prerelease.
-# v1.9.0 is the base so it stays compatible with the controller (protocol 5).
+# Builds the GaggiMate *display* firmware from an upstream release tag plus the
+# matching patches in patches/ (*-<base>.patch), and publishes the files needed
+# for a USB flash (firmware.bin @ 0x10000, boot_app0.bin @ 0xe000) as a GitHub
+# prerelease. The base MUST match the controller's firmware version (the
+# display<->controller protocol differs between releases).
 # Run manually: Actions tab -> "Build Display Firmware" -> Run workflow.
 name: Build Display Firmware
 
 on:
   workflow_dispatch:
     inputs:
+      base:
+        description: "Upstream release tag to build on (must match the controller)"
+        required: true
+        default: "v1.10.0"
       label:
-        description: "Version suffix shown on the device (v1.9.0-<label>)"
+        description: "Version suffix shown on the device (<base>-<label>)"
         required: true
         default: "wifi1"
 
@@ -17,7 +22,7 @@ permissions:
   contents: write
 
 env:
-  BASE_REF: v1.9.0
+  BASE_REF: ${{ inputs.base }}
 
 jobs:
   build-display:
@@ -40,7 +45,8 @@ jobs:
         run: |
           git config user.name  "gaggimate-fork-build"
           git config user.email "build@users.noreply.github.com"
-          for p in ../fork/patches/*.patch; do
+          ls ../fork/patches/*-${BASE_REF}.patch >/dev/null || { echo "No patches for ${BASE_REF}"; exit 1; }
+          for p in ../fork/patches/*-${BASE_REF}.patch; do
             echo "Applying $p"
             git apply --verbose --ignore-whitespace "$p"
           done
@@ -122,5 +128,5 @@ jobs:
             --repo "${{ github.repository }}" \
             --target "${{ github.sha }}" \
             --title "Display firmware ${VERSION} (#${{ github.run_number }})" \
-            --notes "Display-only firmware: upstream ${BASE_REF} + fork patches. USB flash: boot_app0.bin @ 0xe000, display-firmware-*.bin @ 0x10000. Do NOT erase flash. Controller stays on ${BASE_REF}." \
+            --notes "Display-only firmware: upstream ${BASE_REF} + fork patches. USB flash: boot_app0.bin @ 0xe000, display-firmware-*.bin @ 0x10000. Do NOT erase flash. Controller must also be on ${BASE_REF}." \
             --prerelease
