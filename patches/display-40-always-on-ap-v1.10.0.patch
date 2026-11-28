@@ -1,0 +1,156 @@
+diff --git a/src/display/core/Controller.cpp b/src/display/core/Controller.cpp
+index 77a7bd7..e223dd0 100644
+--- a/src/display/core/Controller.cpp
++++ b/src/display/core/Controller.cpp
+@@ -561,6 +561,8 @@ void Controller::setupWifi() {
+             ESP_LOGI(LOG_TAG, "Connected to %s with IP address %s", settings.getWifiSsid().c_str(),
+                      WiFi.localIP().toString().c_str());
+             setupTime();
++            if (WIFI_ALWAYS_ON_AP)
++                startAlwaysOnAp();
+         } else {
+             WiFi.disconnect(true, true);
+             ESP_LOGI(LOG_TAG, "Timed out while connecting to WiFi");
+@@ -615,30 +617,81 @@ void Controller::setupTime() {
+     sntp_init();
+ }
+ 
++void Controller::rememberStaLink() {
++    lastStaChannel = WiFi.channel();
++    const uint8_t *bssid = WiFi.BSSID();
++    if (bssid != nullptr) {
++        memcpy(lastStaBssid, bssid, sizeof(lastStaBssid));
++        haveStaBssid = true;
++    }
++}
++
++void Controller::startAlwaysOnAp() {
++    const String apPassword = settings.getWifiApPassword();
++    const bool secured = apPassword.length() >= WIFI_AP_PASSWORD_MIN_LENGTH;
++    rememberStaLink();
++    // Our own pinned-channel retry (loopApStaRetry) replaces the SDK's, which
++    // scans every channel and would drag the AP (and the tablet on it) along.
++    WiFi.setAutoReconnect(false);
++    WiFi.mode(WIFI_AP_STA);
++    WiFi.softAPConfig(WIFI_AP_IP, WIFI_AP_IP, WIFI_SUBNET_MASK);
++    WiFi.softAP(WIFI_AP_SSID, secured ? apPassword.c_str() : nullptr, lastStaChannel ? lastStaChannel : 1);
++    ESP_LOGI(LOG_TAG, "Always-on AP %s started on channel %u", WIFI_AP_SSID, (unsigned)WiFi.channel());
++    diag::log("wifi: always-on AP '%s' up on ch %u, tablet URL http://%s/", WIFI_AP_SSID, (unsigned)WiFi.channel(),
++              WIFI_AP_IP.toString().c_str());
++}
++
+ void Controller::loopApStaRetry() {
+-    if (!isApConnection || !apStaRetryEnabled || updating)
++    if (updating)
+         return;
+     const unsigned long now = millis();
++
++    // Always-on AP and the home link dropped: retry on the known channel/BSSID
++    // (no scan), so the AP the tablet uses never changes channel.
++    if (WIFI_ALWAYS_ON_AP && !isApConnection && haveStaBssid) {
++        if (WiFi.status() == WL_CONNECTED || now - lastApStaRetry < AP_STA_RETRY_INTERVAL_MS || isActive())
++            return;
++        lastApStaRetry = now;
++        diag::log("wifi: home link down, retrying on ch %u", (unsigned)lastStaChannel);
++        WiFi.begin(settings.getWifiSsid().c_str(), settings.getWifiPassword().c_str(), lastStaChannel, lastStaBssid);
++        return;
++    }
++
++    if (!isApConnection || !apStaRetryEnabled)
++        return;
+     if (now - lastApStaRetry < AP_STA_RETRY_INTERVAL_MS)
+         return;
+     lastApStaRetry = now;
+-    // A station attempt makes the AP follow the home network's channel, which
+-    // would drop anyone using the setup AP (setup wizard included), and costs
+-    // radio airtime that BLE needs during a shot: only retry when the AP is
+-    // unused, no wizard scan is running and the machine is idle.
+-    if (WiFi.softAPgetStationNum() > 0 || WiFi.scanComplete() == WIFI_SCAN_RUNNING || isActive())
++    // A station attempt scans all channels and the AP follows the home network's
++    // channel, dropping anyone on the AP (setup wizard, tablet) for a moment; it
++    // also costs radio airtime that BLE needs during a shot. Skip while a wizard
++    // scan runs or the machine is busy; with someone on the AP only retry rarely
++    // (always-on AP: the tablet lives there) or not at all.
++    if (WiFi.scanComplete() == WIFI_SCAN_RUNNING || isActive())
+         return;
++    if (WiFi.softAPgetStationNum() > 0) {
++        if (!WIFI_ALWAYS_ON_AP || now - lastApStaRetryInUse < AP_IN_USE_SCAN_RETRY_MS)
++            return;
++        lastApStaRetryInUse = now;
++    }
+     ESP_LOGI(LOG_TAG, "AP fallback: retrying station connect to %s", settings.getWifiSsid().c_str());
++    diag::log("wifi: AP fallback, retrying home network (scan)");
+     WiFi.begin(settings.getWifiSsid(), settings.getWifiPassword());
+ }
+ 
+ void Controller::recoverStaFromAp() {
+-    ESP_LOGI(LOG_TAG, "AP fallback: station connected to %s with IP %s, stopping AP", settings.getWifiSsid().c_str(),
++    ESP_LOGI(LOG_TAG, "AP fallback: station connected to %s with IP %s", settings.getWifiSsid().c_str(),
+              WiFi.localIP().toString().c_str());
+     isApConnection = false;
+     apStaRetryEnabled = false;
+-    WiFi.softAPdisconnect(true); // AP+STA -> STA, station link stays up
+-    WiFi.setAutoReconnect(true);
++    if (WIFI_ALWAYS_ON_AP) {
++        // Keep the AP for the tablet; it has already moved to the station's channel.
++        rememberStaLink();
++        WiFi.setAutoReconnect(false);
++    } else {
++        WiFi.softAPdisconnect(true); // AP+STA -> STA, station link stays up
++        WiFi.setAutoReconnect(true);
++    }
+     setupTime();
+ }
+ 
+@@ -741,8 +794,9 @@ void Controller::loopDiagHeartbeat(unsigned long now) {
+     if (now - lastDiagHeartbeat < 10000)
+         return;
+     lastDiagHeartbeat = now;
+-    diag::log("hb: wifi=%d rssi=%d ch=%d ap=%d | ctrl_link=%d | scale=%d | heap_int=%u min_int=%u | loop_max=%lums mode=%d",
++    diag::log("hb: wifi=%d rssi=%d ch=%d ap=%d ap_clients=%d | ctrl_link=%d | scale=%d | heap_int=%u min_int=%u | loop_max=%lums mode=%d",
+               WiFi.status() == WL_CONNECTED ? 1 : 0, WiFi.RSSI(), WiFi.channel(), isApConnection ? 1 : 0,
++              (int)WiFi.softAPgetStationNum(),
+               comms.isConnected() ? 1 : 0, BLEScales.isConnected() ? 1 : 0,
+               (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+               loopMaxMs, mode);
+diff --git a/src/display/core/Controller.h b/src/display/core/Controller.h
+index 59606e3..6f471b6 100644
+--- a/src/display/core/Controller.h
++++ b/src/display/core/Controller.h
+@@ -209,6 +209,8 @@ class Controller {
+     void loopApStaRetry();
+     void recoverStaFromAp();
+     void loopDiagHeartbeat(unsigned long now);
++    void startAlwaysOnAp();
++    void rememberStaLink();
+ 
+     // Functional methods
+     void updateControl();
+@@ -324,6 +326,12 @@ class Controller {
+     unsigned long loopMaxMs = 0;
+     unsigned long lastDiagHeartbeat = 0;
+     static const unsigned long AP_STA_RETRY_INTERVAL_MS = 30000;
++    // Always-on AP: last home-network channel/BSSID, for retries that don't scan.
++    uint8_t lastStaChannel = 0;
++    uint8_t lastStaBssid[6] = {0};
++    bool haveStaBssid = false;
++    unsigned long lastApStaRetryInUse = 0;
++    static const unsigned long AP_IN_USE_SCAN_RETRY_MS = 5UL * 60UL * 1000UL;
+     // WiFi up/down is signalled (flag only) from the Arduino WiFi event task and
+     // acted on in loop(): doing server/socket/mDNS start-stop in that small-stack
+     // callback corrupted the heap under load. See setupWifi() + loop().
+diff --git a/src/display/core/constants.h b/src/display/core/constants.h
+index 730769d..f6dc8cd 100644
+--- a/src/display/core/constants.h
++++ b/src/display/core/constants.h
+@@ -34,6 +34,10 @@ constexpr char DEFAULT_HOME_ASSISTANT_TOPIC[] = "homeassistant";
+ constexpr float DEFAULT_STEAM_PUMP_PERCENTAGE = 4.f;
+ constexpr float DEFAULT_STEAM_PUMP_CUTOFF = 2.f;
+ constexpr int WIFI_CONNECT_ATTEMPTS = 40; // 20 s boot wait (was 10 s); AP fallback keeps retrying STA afterwards
++// Fork: keep the "GaggiMate" access point up next to the home-network station so a
++// tablet sitting at the machine can connect directly (strong link) instead of via a
++// distant router. Station retries stay on the known channel so the AP never hops.
++constexpr bool WIFI_ALWAYS_ON_AP = true;
+ 
+ constexpr float DEFAULT_COMMUTATION_GAIN = 0.7f;
+ constexpr float DEFAULT_CONVERGENCE_GAIN = 1.0f;
