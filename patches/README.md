@@ -10,3 +10,8 @@ every patch for the chosen base. **The base must match the controller's version*
   out, keep the AP+STA fallback retrying the saved network every 30 s (only while
   idle, with nobody on the setup AP and no wizard scan running); once connected,
   drop the AP and continue as normal.
+- `display-ble-scale-task-*.patch` — run the BLE scale plugin on its own FreeRTOS
+  task instead of the main loop. Connecting to / losing a scale does blocking
+  NimBLE work (connect, GATT discovery, up to tens of seconds) that used to freeze
+  the main loop, so the app got no status updates. The scale pointer is now a
+  shared_ptr swapped under a mutex so other tasks read a stable snapshot.

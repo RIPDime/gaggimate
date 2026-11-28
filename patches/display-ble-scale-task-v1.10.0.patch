@@ -1,0 +1,307 @@
+diff --git a/src/display/plugins/BLEScalePlugin.cpp b/src/display/plugins/BLEScalePlugin.cpp
+index 6745231..f0f4549 100644
+--- a/src/display/plugins/BLEScalePlugin.cpp
++++ b/src/display/plugins/BLEScalePlugin.cpp
+@@ -94,8 +94,9 @@ void BLEScalePlugin::setup(Controller *controller, PluginManager *manager) {
+     });
+     manager->on("controller:brew:prestart", [this](Event const &) { onProcessStart(); });
+     manager->on("controller:brew:end", [this](Event const &) {
+-        if (scale != nullptr && scale->isConnected() && scale->hasTimerControl()) {
+-            scale->stopTimer();
++        auto s = current();
++        if (s != nullptr && s->isConnected() && s->hasTimerControl()) {
++            s->stopTimer();
+         }
+     });
+     manager->on("controller:grind:start", [this](Event const &) { onProcessStart(); });
+@@ -110,9 +111,24 @@ void BLEScalePlugin::setup(Controller *controller, PluginManager *manager) {
+             active = false;
+         }
+     });
++
++    // Core 1 alongside the Arduino loop, same priority: BLE host work happens on
++    // the NimBLE task; this task only waits on it, off the main loop.
++    if (xTaskCreatePinnedToCore(taskLoop, "BLEScale", TASK_STACK_BYTES, this, 1, &taskHandle, 1) != pdPASS) {
++        ESP_LOGE("BLEScalePlugin", "Failed to start scale task");
++        taskHandle = nullptr;
++    }
++}
++
++void BLEScalePlugin::taskLoop(void *arg) {
++    auto *self = static_cast<BLEScalePlugin *>(arg);
++    for (;;) {
++        self->runLoop();
++        vTaskDelay(TASK_PERIOD);
++    }
+ }
+ 
+-void BLEScalePlugin::loop() {
++void BLEScalePlugin::runLoop() {
+     if (forgetRequested.exchange(false) && controller != nullptr) {
+         ESP_LOGI("BLEScalePlugin", "Forgetting saved scale");
+         controller->getSettings().setSavedScale("");
+@@ -242,8 +258,11 @@ void BLEScalePlugin::connect(const std::string &uuid) {
+         return;
+     }
+ 
++    {
++        std::lock_guard<std::mutex> lock(scaleMutex);
++        this->uuid = uuid;
++    }
+     doConnect = true;
+-    this->uuid = uuid;
+     if (controller->getSettings().getSavedScale() != uuid.c_str()) {
+         controller->getSettings().setSavedScaleName("");
+     }
+@@ -294,8 +313,11 @@ void BLEScalePlugin::disconnect() {
+             scale->disconnect();
+         }
+ 
+-        scale = nullptr;
+-        uuid = "";
++        setScale(nullptr);
++        {
++            std::lock_guard<std::mutex> lock(scaleMutex);
++            uuid = "";
++        }
+         doConnect = false;
+         // Reset metadata caches so we re-emit change events when a new scale
+         // connects (possibly a different model with different capabilities).
+@@ -305,14 +327,16 @@ void BLEScalePlugin::disconnect() {
+ }
+ 
+ void BLEScalePlugin::onProcessStart() const {
+-    if (scale != nullptr && scale->isConnected()) {
++    // Runs on the caller's task (brew start, UI, web): use a snapshot of the scale.
++    auto s = current();
++    if (s != nullptr && s->isConnected()) {
+         // Double tare with validation
+-        scale->tare();
++        s->tare();
+         delay(50);
+ 
+         // Check if scale is still connected before second tare
+-        if (scale != nullptr && scale->isConnected()) {
+-            scale->tare();
++        if (s->isConnected()) {
++            s->tare();
+         }
+     }
+ }
+@@ -338,6 +362,7 @@ void BLEScalePlugin::tare() const { onProcessStart(); }
+ 
+ void BLEScalePlugin::establishConnection() {
+     doConnect = false;
++    const std::string uuid = currentUuid();
+     if (uuid.empty()) {
+         ESP_LOGE("BLEScalePlugin", "Cannot establish connection with empty UUID");
+         return;
+@@ -369,7 +394,9 @@ void BLEScalePlugin::establishConnection() {
+                 return;
+             }
+ 
+-            scale = factory->create(d);
++            // Build and connect a local instance; publish it only once connected
++            // so other tasks never see a half-initialised scale.
++            std::shared_ptr<RemoteScales> scale(factory->create(d));
+             if (!scale) {
+                 ESP_LOGE("BLEScalePlugin", "Connection to device %s failed", d.getName().c_str());
+                 emitConnectError(uuid, "unsupported");
+@@ -398,11 +425,18 @@ void BLEScalePlugin::establishConnection() {
+             if (!connectResult) {
+                 ESP_LOGW("BLEScalePlugin", "Failed to connect to scale, retrying scan");
+                 emitConnectError(uuid, "connect_failed");
+-                disconnect();
++                // Never published, so tear down the local instance directly.
++                scale->disconnect();
++                scale.reset();
++                {
++                    std::lock_guard<std::mutex> lock(scaleMutex);
++                    this->uuid = "";
++                }
+                 if (scanner != nullptr) {
+                     scanner->initializeAsyncScan();
+                 }
+             } else {
++                setScale(scale);
+                 const String name = scale->getDeviceName().c_str();
+                 if (controller->getSettings().getSavedScaleName() != name) {
+                     controller->getSettings().setSavedScaleName(name);
+@@ -460,8 +494,9 @@ void BLEScalePlugin::onMeasurement(float value) {
+     // (~10 Hz) without having to poll. Controller.onVolumetricMeasurement
+     // updates lastBluetoothMeasurement timestamps as a side effect; we reuse
+     // a lighter path here since flow is not gating shot state.
+-    if (scale != nullptr && scale->hasFlowRate() && pluginManager != nullptr) {
+-        pluginManager->trigger("controller:volumetric-measurement:scale-flow:change", "value", scale->getFlowRate());
++    auto s = current();
++    if (s != nullptr && s->hasFlowRate() && pluginManager != nullptr) {
++        pluginManager->trigger("controller:volumetric-measurement:scale-flow:change", "value", s->getFlowRate());
+     }
+ }
+ 
+diff --git a/src/display/plugins/BLEScalePlugin.h b/src/display/plugins/BLEScalePlugin.h
+index 274b942..f58bf39 100644
+--- a/src/display/plugins/BLEScalePlugin.h
++++ b/src/display/plugins/BLEScalePlugin.h
+@@ -4,7 +4,10 @@
+ #include "remote_scales.h"
+ #include "remote_scales_plugin_registry.h"
+ #include <atomic>
++#include <freertos/FreeRTOS.h>
++#include <freertos/task.h>
+ #include <memory>
++#include <mutex>
+ 
+ void on_ble_measurement(float value);
+ 
+@@ -20,31 +23,33 @@ class BLEScalePlugin : public Plugin {
+     ~BLEScalePlugin();
+ 
+     void setup(Controller *controller, PluginManager *pluginManager) override;
+-    void loop() override;
++    // No-op: the scale work runs on its own task (see taskLoop) so blocking BLE
++    // connect/discovery/disconnect can't stall the main loop (web socket status,
++    // WiFi events, buttons).
++    void loop() override {}
+ 
+     void connect(const std::string &uuid);
+     void scan();
+     void forget();
+     void disconnect();
+     void onMeasurement(float value);
+-    bool isConnected() { return scale != nullptr && scale->isConnected(); };
+-    std::string getName() {
+-        if (scale != nullptr && scale->isConnected()) {
+-            return scale->getDeviceName();
+-        }
+-        return "";
++    // Accessors may run on any task: take a snapshot of the scale pointer under
++    // the lock so the scale task can't free it mid-call.
++    bool isConnected() const {
++        auto s = current();
++        return s != nullptr && s->isConnected();
+     };
+-    std::string getUUID() {
+-        if (scale != nullptr && scale->isConnected()) {
+-            return scale->getDeviceAddress();
+-        }
+-        return "";
++    std::string getName() const {
++        auto s = current();
++        return s != nullptr && s->isConnected() ? s->getDeviceName() : "";
+     };
+-    int getRSSI() {
+-        if (scale != nullptr && scale->isConnected()) {
+-            return scale->getRSSI();
+-        }
+-        return 0;
++    std::string getUUID() const {
++        auto s = current();
++        return s != nullptr && s->isConnected() ? s->getDeviceAddress() : "";
++    };
++    int getRSSI() const {
++        auto s = current();
++        return s != nullptr && s->isConnected() ? s->getRSSI() : 0;
+     };
+ 
+     std::vector<DiscoveredDevice> getDiscoveredScales() const;
+@@ -52,20 +57,61 @@ class BLEScalePlugin : public Plugin {
+ 
+     // Accessors for the native scale fields that drivers optionally expose
+     // (see RemoteScales). Each returns a sentinel value if not supported.
+-    float getFlowRate() const { return scale != nullptr && scale->hasFlowRate() ? scale->getFlowRate() : 0.0f; }
+-    bool hasFlowRate() const { return scale != nullptr && scale->hasFlowRate(); }
++    float getFlowRate() const {
++        auto s = current();
++        return s != nullptr && s->hasFlowRate() ? s->getFlowRate() : 0.0f;
++    }
++    bool hasFlowRate() const {
++        auto s = current();
++        return s != nullptr && s->hasFlowRate();
++    }
+     uint8_t getBatteryLevel() const {
+-        return scale != nullptr && scale->hasBatteryLevel() ? scale->getBatteryLevel() : REMOTE_SCALES_BATTERY_UNKNOWN;
++        auto s = current();
++        return s != nullptr && s->hasBatteryLevel() ? s->getBatteryLevel() : REMOTE_SCALES_BATTERY_UNKNOWN;
++    }
++    bool hasBatteryLevel() const {
++        auto s = current();
++        return s != nullptr && s->hasBatteryLevel();
+     }
+-    bool hasBatteryLevel() const { return scale != nullptr && scale->hasBatteryLevel(); }
+     ScaleWeightUnit getWeightUnit() const {
+-        return scale != nullptr && scale->hasWeightUnit() ? scale->getWeightUnit() : ScaleWeightUnit::UNKNOWN;
++        auto s = current();
++        return s != nullptr && s->hasWeightUnit() ? s->getWeightUnit() : ScaleWeightUnit::UNKNOWN;
++    }
++    bool hasWeightUnit() const {
++        auto s = current();
++        return s != nullptr && s->hasWeightUnit();
++    }
++    uint32_t getScaleTimerMs() const {
++        auto s = current();
++        return s != nullptr && s->hasScaleTimer() ? s->getScaleTimerMs() : 0;
++    }
++    bool hasScaleTimer() const {
++        auto s = current();
++        return s != nullptr && s->hasScaleTimer();
+     }
+-    bool hasWeightUnit() const { return scale != nullptr && scale->hasWeightUnit(); }
+-    uint32_t getScaleTimerMs() const { return scale != nullptr && scale->hasScaleTimer() ? scale->getScaleTimerMs() : 0; }
+-    bool hasScaleTimer() const { return scale != nullptr && scale->hasScaleTimer(); }
+ 
+   private:
++    static void taskLoop(void *arg);
++    void runLoop();
++    std::shared_ptr<RemoteScales> current() const {
++        std::lock_guard<std::mutex> lock(scaleMutex);
++        return scale;
++    }
++    void setScale(std::shared_ptr<RemoteScales> next) {
++        std::shared_ptr<RemoteScales> previous;
++        {
++            std::lock_guard<std::mutex> lock(scaleMutex);
++            previous = std::move(scale);
++            scale = std::move(next);
++        }
++        // previous is released here, outside the lock: its destructor talks to
++        // NimBLE, whose callbacks (onMeasurement) take scaleMutex.
++    }
++    std::string currentUuid() const {
++        std::lock_guard<std::mutex> lock(scaleMutex);
++        return uuid;
++    }
++
+     void update();
+     void onProcessStart() const;
+     void pollScaleMetadata();
+@@ -75,10 +121,11 @@ class BLEScalePlugin : public Plugin {
+     void emitScanComplete();
+     void emitConnectError(const std::string &address, const char *reason);
+ 
+-    bool active = false;
+-    bool shutdownPending = false; // set on entering standby, consumed by loop() before disconnecting
+-    bool doConnect = false;
+-    std::string uuid;
++    // Set from event handlers / web requests on other tasks, read by the scale task.
++    std::atomic<bool> active{false};
++    std::atomic<bool> shutdownPending{false}; // set on entering standby, consumed by loop() before disconnecting
++    std::atomic<bool> doConnect{false};
++    std::string uuid; // guarded by scaleMutex
+ 
+     std::atomic<bool> scanRequested{false};   // set by scan() from any task, consumed in loop()
+     std::atomic<bool> forgetRequested{false}; // set by forget() from any task, consumed in loop()
+@@ -101,7 +148,12 @@ class BLEScalePlugin : public Plugin {
+     PluginManager *pluginManager = nullptr;
+     RemoteScalesPluginRegistry *pluginRegistry = nullptr;
+     std::unique_ptr<RemoteScalesScanner> scanner;
+-    std::unique_ptr<RemoteScales> scale = nullptr;
++    // Only the scale task replaces it (under scaleMutex); other tasks read it via current().
++    std::shared_ptr<RemoteScales> scale = nullptr;
++    mutable std::mutex scaleMutex;
++    TaskHandle_t taskHandle = nullptr;
++    static constexpr uint32_t TASK_STACK_BYTES = 8192;
++    static constexpr TickType_t TASK_PERIOD = pdMS_TO_TICKS(10);
+ };
+ 
+ extern BLEScalePlugin BLEScales;
