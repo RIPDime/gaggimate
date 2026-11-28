@@ -15,3 +15,9 @@ every patch for the chosen base. **The base must match the controller's version*
   NimBLE work (connect, GATT discovery, up to tens of seconds) that used to freeze
   the main loop, so the app got no status updates. The scale pointer is now a
   shared_ptr swapped under a mutex so other tasks read a stable snapshot.
+- `display-zz-diag-log-*.patch` — always-on diagnostic log (48 KB ring in PSRAM)
+  readable at `GET /api/diag/log`: WiFi disconnect reasons / IP, web socket
+  clients, controller link, coex changes, scale connect/disconnect timings,
+  main-loop gaps and any plugin/comms step taking >= 150 ms, plus a 10 s
+  heartbeat (RSSI, heap, loop max). Applied last (zz) since it touches files the
+  other patches change.

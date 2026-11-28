@@ -1,0 +1,469 @@
+diff --git a/src/display/core/Controller.cpp b/src/display/core/Controller.cpp
+index ad18c0d..77a7bd7 100644
+--- a/src/display/core/Controller.cpp
++++ b/src/display/core/Controller.cpp
+@@ -28,6 +28,10 @@
+ #include <display/util/FsUtil.h>
+ #ifndef GAGGIMATE_SIM // network/BLE plugins are device-only
+ #include <display/plugins/BLEScalePlugin.h>
++#include <display/core/DiagLog.h>
++#include <esp_heap_caps.h>
++#include <esp_system.h>
++#include <version.h>
+ #include <display/plugins/HomekitPlugin.h>
+ #include <display/plugins/ImprovPlugin.h>
+ #include <display/plugins/MQTTPlugin.h>
+@@ -57,6 +61,8 @@ float normalizeWeightForDisplay(double measurement) {
+ 
+ void Controller::setup() {
+     mode = MODE_STANDBY;
++    diag::begin();
++    diag::log("boot: display firmware %s, reset reason %d", BUILD_GIT_VERSION, (int)esp_reset_reason());
+ 
+     // Web assets are served from this partition. LittleFS (not SPIFFS): SPIFFS
+     // has no directory tree, so stat()/exists() is O(whole filesystem) and a
+@@ -89,41 +95,41 @@ void Controller::setup() {
+     profileManager->setup();
+ #ifndef GAGGIMATE_SIM // mDNS/HomeKit are device-only
+     if (settings.isHomekit())
+-        pluginManager->registerPlugin(new HomekitPlugin(settings.getWifiSsid(), settings.getWifiPassword()));
++        pluginManager->registerPlugin(new HomekitPlugin(settings.getWifiSsid(), settings.getWifiPassword()), "HomekitPlugin");
+     else
+-        pluginManager->registerPlugin(new mDNSPlugin());
++        pluginManager->registerPlugin(new mDNSPlugin(), "mDNSPlugin");
+ #endif
+     if (settings.isBoilerFillActive()) {
+-        pluginManager->registerPlugin(new BoilerFillPlugin());
++        pluginManager->registerPlugin(new BoilerFillPlugin(), "BoilerFillPlugin");
+     }
+     if (settings.isSmartGrindActive()) {
+-        pluginManager->registerPlugin(new SmartGrindPlugin());
++        pluginManager->registerPlugin(new SmartGrindPlugin(), "SmartGrindPlugin");
+     }
+ #ifndef GAGGIMATE_SIM // MQTT/HomeAssistant is device-only
+     if (settings.isHomeAssistant()) {
+-        pluginManager->registerPlugin(new MQTTPlugin());
++        pluginManager->registerPlugin(new MQTTPlugin(), "MQTTPlugin");
+     }
+ #endif
+-    pluginManager->registerPlugin(new WebUIPlugin());
++    pluginManager->registerPlugin(new WebUIPlugin(), "WebUIPlugin");
+     if (settings.isMahlkonigActive()) {
+-        pluginManager->registerPlugin(new MahlkonigPlugin());
++        pluginManager->registerPlugin(new MahlkonigPlugin(), "MahlkonigPlugin");
+     }
+ #ifndef GAGGIMATE_SIM // WiFi watchdogs and BLE scales are device-only
+-    pluginManager->registerPlugin(new NetworkWatchdogPlugin());
+-    pluginManager->registerPlugin(new WifiStaWatchdogPlugin());
+-    pluginManager->registerPlugin(new ImprovPlugin());
++    pluginManager->registerPlugin(new NetworkWatchdogPlugin(), "NetworkWatchdogPlugin");
++    pluginManager->registerPlugin(new WifiStaWatchdogPlugin(), "WifiStaWatchdogPlugin");
++    pluginManager->registerPlugin(new ImprovPlugin(), "ImprovPlugin");
+ #endif
+-    pluginManager->registerPlugin(&ShotHistory);
++    pluginManager->registerPlugin(&ShotHistory, "ShotHistory");
+ #ifndef GAGGIMATE_SIM
+-    pluginManager->registerPlugin(&BLEScales);
++    pluginManager->registerPlugin(&BLEScales, "BLEScales");
+ #endif
+     if (settings.isSmartDoseActive()) {
+-        pluginManager->registerPlugin(&SmartDose);
++        pluginManager->registerPlugin(&SmartDose, "SmartDose");
+     }
+-    pluginManager->registerPlugin(new LedControlPlugin());
+-    pluginManager->registerPlugin(new AutoWakeupPlugin());
+-    pluginManager->registerPlugin(new CleaningSchedulePlugin());
+-    pluginManager->registerPlugin(new SetupWizardPlugin());
++    pluginManager->registerPlugin(new LedControlPlugin(), "LedControlPlugin");
++    pluginManager->registerPlugin(new AutoWakeupPlugin(), "AutoWakeupPlugin");
++    pluginManager->registerPlugin(new CleaningSchedulePlugin(), "CleaningSchedulePlugin");
++    pluginManager->registerPlugin(new SetupWizardPlugin(), "SetupWizardPlugin");
+     pluginManager->setup(this);
+ 
+     pluginManager->on("profiles:profile:save", [this](Event const &event) {
+@@ -290,6 +296,7 @@ void Controller::setupBluetooth() {
+         steamLevelKnown = false;
+         controlStateSent = false;
+         settleResendAt = 0;
++        diag::log("ctrl: link %s", connected ? "connected" : "lost");
+         if (connected) {
+             waitingForController = false;
+             applyConnectionPriority(true);
+@@ -526,6 +533,7 @@ void Controller::setupWifi() {
+                 ESP_LOGW(LOG_TAG, "STA disconnected: reason=%u (%s) bssid=%02x:%02x:%02x:%02x:%02x:%02x ssid=%.*s", d.reason,
+                          name && *name ? name : "vendor/unknown", d.bssid[0], d.bssid[1], d.bssid[2], d.bssid[3], d.bssid[4],
+                          d.bssid[5], (int)d.ssid_len, d.ssid);
++                lastStaDisconnectReason = d.reason;
+                 wifiDisconnectedPending = true;
+             },
+             WiFiEvent_t::ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+@@ -637,8 +645,16 @@ void Controller::recoverStaFromAp() {
+ void Controller::loop() {
+     // Act on WiFi link-state changes flagged by the (small-stack) event task here
+     // on the main loop. Disconnect before connect so a flap is ordered correctly.
++    const unsigned long loopStart = millis();
++    if (lastLoopStart != 0 && loopStart - lastLoopStart >= 400)
++        diag::log("loop: main loop gap %lu ms", loopStart - lastLoopStart);
++    lastLoopStart = loopStart;
++    loopDiagHeartbeat(loopStart);
++
+     if (wifiDisconnectedPending) {
+         wifiDisconnectedPending = false;
++        diag::log("wifi: STA disconnected reason=%u (%s)", (unsigned)lastStaDisconnectReason.load(),
++                  WiFi.disconnectReasonName(static_cast<wifi_err_reason_t>(lastStaDisconnectReason.load())));
+         // In AP fallback a failed station retry is expected and the AP the web
+         // UI runs on is unaffected, so don't broadcast a network-down event.
+         if (!isApConnection)
+@@ -646,6 +662,8 @@ void Controller::loop() {
+     }
+     if (wifiConnectedPending) {
+         wifiConnectedPending = false;
++        diag::log("wifi: got IP %s rssi=%d ch=%d ap_fallback=%d", WiFi.localIP().toString().c_str(), WiFi.RSSI(),
++                  WiFi.channel(), isApConnection ? 1 : 0);
+         if (isApConnection && WiFi.status() == WL_CONNECTED) {
+             recoverStaFromAp();
+         }
+@@ -662,7 +680,10 @@ void Controller::loop() {
+     }
+ 
+     if (initialized) {
++        const unsigned long commsStart = millis();
+         comms.loop(); // drive the comms send pump + retransmit
++        if (millis() - commsStart >= 150)
++            diag::log("loop: comms.loop took %lu ms", millis() - commsStart);
+         // Stop + tare go out on the fast interval; the switch back starts only once the link is quiet (or after a cap).
+         if (relaxPending && (comms.isIdle() || millis() - relaxRequestedAt > RELAX_TIMEOUT_MS)) {
+             relaxPending = false;
+@@ -704,9 +725,28 @@ void Controller::loop() {
+         pluginManager->trigger("controller:bluetooth:waiting");
+     }
+ 
+-    if (comms.isReadyForConnection() && comms.connectToServer()) {
+-        waitingForController = false;
++    if (comms.isReadyForConnection()) {
++        const unsigned long t = millis();
++        if (comms.connectToServer())
++            waitingForController = false;
++        if (millis() - t >= 150)
++            diag::log("loop: connectToServer took %lu ms", millis() - t);
+     }
++    const unsigned long loopTook = millis() - loopStart;
++    if (loopTook > loopMaxMs)
++        loopMaxMs = loopTook;
++}
++
++void Controller::loopDiagHeartbeat(unsigned long now) {
++    if (now - lastDiagHeartbeat < 10000)
++        return;
++    lastDiagHeartbeat = now;
++    diag::log("hb: wifi=%d rssi=%d ch=%d ap=%d | ctrl_link=%d | scale=%d | heap_int=%u min_int=%u | loop_max=%lums mode=%d",
++              WiFi.status() == WL_CONNECTED ? 1 : 0, WiFi.RSSI(), WiFi.channel(), isApConnection ? 1 : 0,
++              comms.isConnected() ? 1 : 0, BLEScales.isConnected() ? 1 : 0,
++              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
++              loopMaxMs, mode);
++    loopMaxMs = 0;
+ }
+ 
+ void Controller::loopLogic() {
+@@ -904,6 +944,7 @@ void Controller::applyConnectionPriority(bool force) {
+         comms.setLowLatency(lowLatency);
+         const bool radioLink = comms.getLinkType() != LinkType::Uart;
+         esp_coex_preference_set(lowLatency && radioLink ? ESP_COEX_PREFER_BT : ESP_COEX_PREFER_WIFI);
++        diag::log("coex: prefer %s (shot=%d)", lowLatency && radioLink ? "BT" : "WIFI", lowLatency ? 1 : 0);
+     }
+ }
+ 
+diff --git a/src/display/core/Controller.h b/src/display/core/Controller.h
+index a4214f7..59606e3 100644
+--- a/src/display/core/Controller.h
++++ b/src/display/core/Controller.h
+@@ -208,6 +208,7 @@ class Controller {
+     void setupTime();
+     void loopApStaRetry();
+     void recoverStaFromAp();
++    void loopDiagHeartbeat(unsigned long now);
+ 
+     // Functional methods
+     void updateControl();
+@@ -317,6 +318,11 @@ class Controller {
+     // keep retrying the saved network, then drop the AP once the STA gets an IP.
+     bool apStaRetryEnabled = false;
+     unsigned long lastApStaRetry = 0;
++    // Diagnostics (fork patch)
++    std::atomic<uint16_t> lastStaDisconnectReason{0};
++    unsigned long lastLoopStart = 0;
++    unsigned long loopMaxMs = 0;
++    unsigned long lastDiagHeartbeat = 0;
+     static const unsigned long AP_STA_RETRY_INTERVAL_MS = 30000;
+     // WiFi up/down is signalled (flag only) from the Arduino WiFi event task and
+     // acted on in loop(): doing server/socket/mDNS start-stop in that small-stack
+diff --git a/src/display/core/DiagLog.cpp b/src/display/core/DiagLog.cpp
+new file mode 100644
+index 0000000..5b6722a
+--- /dev/null
++++ b/src/display/core/DiagLog.cpp
+@@ -0,0 +1,94 @@
++#include "DiagLog.h"
++#include <cstdarg>
++#include <esp_heap_caps.h>
++#include <freertos/FreeRTOS.h>
++#include <sys/time.h>
++#include <time.h>
++
++namespace diag {
++namespace {
++char *buffer = nullptr;
++size_t capacity = 0;
++size_t head = 0; // next write position
++bool wrapped = false;
++portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
++} // namespace
++
++void begin() {
++    if (buffer != nullptr)
++        return;
++    capacity = 48 * 1024;
++    buffer = static_cast<char *>(heap_caps_malloc(capacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
++    if (buffer == nullptr) {
++        capacity = 4 * 1024;
++        buffer = static_cast<char *>(malloc(capacity));
++    }
++    if (buffer == nullptr)
++        capacity = 0;
++}
++
++void log(const char *fmt, ...) {
++    if (buffer == nullptr)
++        return;
++    char line[224];
++    const unsigned long ms = millis();
++    int n = snprintf(line, sizeof(line), "%6lu.%03lu ", ms / 1000, ms % 1000);
++    timeval tv{};
++    gettimeofday(&tv, nullptr);
++    if (tv.tv_sec > 1700000000) { // NTP synced: add local wall-clock time
++        tm t{};
++        localtime_r(&tv.tv_sec, &t);
++        n += snprintf(line + n, sizeof(line) - n, "%02d:%02d:%02d ", t.tm_hour, t.tm_min, t.tm_sec);
++    }
++    va_list args;
++    va_start(args, fmt);
++    int m = vsnprintf(line + n, sizeof(line) - n - 1, fmt, args);
++    va_end(args);
++    if (m < 0)
++        m = 0;
++    n += m;
++    if (n > static_cast<int>(sizeof(line)) - 2)
++        n = sizeof(line) - 2;
++    line[n++] = '\n';
++
++    portENTER_CRITICAL(&mux);
++    for (int i = 0; i < n; i++) {
++        buffer[head++] = line[i];
++        if (head >= capacity) {
++            head = 0;
++            wrapped = true;
++        }
++    }
++    portEXIT_CRITICAL(&mux);
++}
++
++String dump() {
++    if (buffer == nullptr)
++        return String("diag log unavailable\n");
++    char *copy = static_cast<char *>(heap_caps_malloc(capacity + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
++    if (copy == nullptr)
++        return String("diag log: out of memory\n");
++    size_t len = 0;
++    portENTER_CRITICAL(&mux);
++    if (wrapped) {
++        memcpy(copy, buffer + head, capacity - head);
++        memcpy(copy + (capacity - head), buffer, head);
++        len = capacity;
++    } else {
++        memcpy(copy, buffer, head);
++        len = head;
++    }
++    portEXIT_CRITICAL(&mux);
++    copy[len] = '\0';
++    // Drop the partial first line of a wrapped buffer.
++    const char *start = copy;
++    if (wrapped) {
++        const char *nl = strchr(copy, '\n');
++        if (nl != nullptr)
++            start = nl + 1;
++    }
++    String out(start);
++    free(copy);
++    return out;
++}
++} // namespace diag
+diff --git a/src/display/core/DiagLog.h b/src/display/core/DiagLog.h
+new file mode 100644
+index 0000000..9a2df25
+--- /dev/null
++++ b/src/display/core/DiagLog.h
+@@ -0,0 +1,11 @@
++#pragma once
++// Always-on diagnostic log for intermittent field problems (fork patch).
++// A ring buffer in PSRAM holds the last ~48 KB of timestamped lines; read it
++// over WiFi at GET /api/diag/log, no serial cable needed.
++#include <Arduino.h>
++
++namespace diag {
++void begin();
++void log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
++String dump();
++} // namespace diag
+diff --git a/src/display/core/PluginManager.cpp b/src/display/core/PluginManager.cpp
+index 57d23e0..5bcfab7 100644
+--- a/src/display/core/PluginManager.cpp
++++ b/src/display/core/PluginManager.cpp
+@@ -1,6 +1,10 @@
++#include "DiagLog.h"
+ #include "PluginManager.h"
+ 
+-void PluginManager::registerPlugin(Plugin *plugin) { plugins.push_back(plugin); }
++void PluginManager::registerPlugin(Plugin *plugin, const char *name) {
++    plugins.push_back(plugin);
++    pluginNames.push_back(name);
++}
+ 
+ void PluginManager::setup(Controller *controller) {
+     ESP_LOGV("PluginManager", "Setting up PluginManager");
+@@ -16,8 +20,12 @@ void PluginManager::setup(Controller *controller) {
+ void PluginManager::loop() {
+     if (!initialized)
+         return;
+-    for (auto &plugin : plugins) {
+-        plugin->loop();
++    for (size_t i = 0; i < plugins.size(); i++) {
++        const unsigned long start = millis();
++        plugins[i]->loop();
++        const unsigned long took = millis() - start;
++        if (took >= 150)
++            diag::log("loop: plugin %s took %lu ms", pluginNames[i], took);
+     }
+ }
+ 
+diff --git a/src/display/core/PluginManager.h b/src/display/core/PluginManager.h
+index b5d6ae3..f4bc673 100644
+--- a/src/display/core/PluginManager.h
++++ b/src/display/core/PluginManager.h
+@@ -13,7 +13,7 @@ using EventCallback = std::function<void(Event &)>;
+ class Controller;
+ class PluginManager {
+   public:
+-    void registerPlugin(Plugin *plugin);
++    void registerPlugin(Plugin *plugin, const char *name = "?");
+ 
+     void setup(Controller *controller);
+     void loop();
+@@ -29,6 +29,7 @@ class PluginManager {
+   private:
+     bool initialized = false;
+     std::vector<Plugin *> plugins;
++    std::vector<const char *> pluginNames;
+     std::map<std::string, std::vector<EventCallback>> listeners = {};
+ };
+ 
+diff --git a/src/display/plugins/BLEScalePlugin.cpp b/src/display/plugins/BLEScalePlugin.cpp
+index f0f4549..b3df933 100644
+--- a/src/display/plugins/BLEScalePlugin.cpp
++++ b/src/display/plugins/BLEScalePlugin.cpp
+@@ -3,6 +3,7 @@
+ #include "remote_scales_plugin_registry.h"
+ #include <cmath> // For isfinite()
+ #include <display/core/Controller.h>
++#include <display/core/DiagLog.h>
+ #include <scales/acaia.h>
+ #include <scales/bookoo.h>
+ #include <scales/decent.h>
+@@ -194,6 +195,7 @@ void BLEScalePlugin::update() {
+             // Drivers reconnect inside update() with a blocking connect(); drop the scale and let the scan find it again
+             // (GM-215).
+             ESP_LOGW("BLEScalePlugin", "Scale connection lost, resuming scan");
++            diag::log("scale: connection lost");
+             if (pluginManager != nullptr) {
+                 Event event;
+                 event.id = "scale:disconnect";
+@@ -207,7 +209,10 @@ void BLEScalePlugin::update() {
+             }
+             return;
+         }
++        const unsigned long updateStart = millis();
+         scale->update();
++        if (millis() - updateStart >= 200)
++            diag::log("scale: update() took %lu ms", millis() - updateStart);
+         // Poll slow-changing metadata (battery, unit). Flow rate is
+         // emitted inline with each weight measurement, not polled here.
+         pollScaleMetadata();
+@@ -305,6 +310,7 @@ void BLEScalePlugin::emitConnectError(const std::string &address, const char *re
+ 
+ void BLEScalePlugin::disconnect() {
+     if (scale != nullptr) {
++        const unsigned long disconnectStart = millis();
+         // Add small delay to let any pending callbacks complete
+         delay(50);
+ 
+@@ -314,6 +320,7 @@ void BLEScalePlugin::disconnect() {
+         }
+ 
+         setScale(nullptr);
++        diag::log("scale: disconnected in %lu ms", millis() - disconnectStart);
+         {
+             std::lock_guard<std::mutex> lock(scaleMutex);
+             uuid = "";
+@@ -421,7 +428,10 @@ void BLEScalePlugin::establishConnection() {
+                 }
+             });
+ 
++            diag::log("scale: connecting to %s (%s)", uuid.c_str(), d.getName().c_str());
++            const unsigned long connectStart = millis();
+             bool connectResult = scale->connect();
++            diag::log("scale: connect %s after %lu ms", connectResult ? "ok" : "FAILED", millis() - connectStart);
+             if (!connectResult) {
+                 ESP_LOGW("BLEScalePlugin", "Failed to connect to scale, retrying scan");
+                 emitConnectError(uuid, "connect_failed");
+diff --git a/src/display/plugins/WebSocketHandler.cpp b/src/display/plugins/WebSocketHandler.cpp
+index c7bb809..f89a5e3 100644
+--- a/src/display/plugins/WebSocketHandler.cpp
++++ b/src/display/plugins/WebSocketHandler.cpp
+@@ -1,3 +1,4 @@
++#include <display/core/DiagLog.h>
+ #include "WebSocketHandler.h"
+ #include <algorithm>
+ #include <display/core/Controller.h>
+@@ -160,8 +161,11 @@ void WebSocketHandler::attach(AsyncWebServer &server) {
+                 if (lastStateBuffer)
+                     client->text(lastStateBuffer);
+                 ESP_LOGI("WebSocketHandler", "WebSocket client connected (%d open connections)", server->getClients().size());
++                diag::log("ws: client %u connected from %s (%u open)", (unsigned)client->id(),
++                          client->remoteIP().toString().c_str(), (unsigned)server->getClients().size());
+             } else if (type == WS_EVT_DISCONNECT) {
+                 ESP_LOGI("WebSocketHandler", "WebSocket client disconnected (%d open connections)", server->getClients().size());
++                diag::log("ws: client %u disconnected (%u open)", (unsigned)client->id(), (unsigned)server->getClients().size());
+                 rxBuffers.erase(client->id());
+             } else if (type == WS_EVT_DATA) {
+                 handleWebSocketData(server, client, type, arg, data, len);
+diff --git a/src/display/plugins/WebUIPlugin.cpp b/src/display/plugins/WebUIPlugin.cpp
+index 1354c89..16a8a80 100644
+--- a/src/display/plugins/WebUIPlugin.cpp
++++ b/src/display/plugins/WebUIPlugin.cpp
+@@ -1,3 +1,4 @@
++#include <display/core/DiagLog.h>
+ #include "WebUIPlugin.h"
+ #include <DNSServer.h>
+ #include <LittleFS.h>
+@@ -177,6 +178,12 @@ void WebUIPlugin::setupServer() {
+     server.on("/success.txt", [](AsyncWebServerRequest *request) { request->send(200); }); // firefox captive portal call home
+     server.on("/ncsi.txt", [](AsyncWebServerRequest *request) { request->redirect(LOCAL_URL); }); // windows call home
+     server.on("/api/settings", [this](AsyncWebServerRequest *request) { handleSettings(request); });
++    // Fork diagnostics: the recent diag log as plain text.
++    server.on("/api/diag/log", HTTP_GET, [](AsyncWebServerRequest *request) {
++        AsyncWebServerResponse *response = request->beginResponse(200, "text/plain; charset=utf-8", diag::dump());
++        response->addHeader("Cache-Control", "no-store");
++        request->send(response);
++    });
+     server.on("/api/status", [this](AsyncWebServerRequest *request) {
+         AsyncResponseStream *response = request->beginResponseStream("application/json");
+         JsonDocument doc(&psramAllocator);
