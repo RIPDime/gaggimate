@@ -1,0 +1,164 @@
+diff --git a/src/display/core/Controller.cpp b/src/display/core/Controller.cpp
+index cd14e6c..19b6843 100644
+--- a/src/display/core/Controller.cpp
++++ b/src/display/core/Controller.cpp
+@@ -440,12 +440,7 @@ void Controller::setupWifi() {
+         if (WiFi.status() == WL_CONNECTED) {
+             ESP_LOGI(LOG_TAG, "Connected to %s with IP address %s", settings.getWifiSsid().c_str(),
+                      WiFi.localIP().toString().c_str());
+-            configTzTime(resolve_timezone(settings.getTimezone()), NTP_SERVER);
+-            setenv("TZ", resolve_timezone(settings.getTimezone()), 1);
+-            tzset();
+-            sntp_set_sync_mode(SNTP_SYNC_MODE_SMOOTH);
+-            sntp_setservername(0, NTP_SERVER);
+-            sntp_init();
++            setupTime();
+         } else {
+             WiFi.disconnect(true, true);
+             ESP_LOGI(LOG_TAG, "Timed out while connecting to WiFi");
+@@ -457,7 +452,12 @@ void Controller::setupWifi() {
+         const String apPassword = settings.getWifiApPassword();
+         // WPA2 requires >= 8 chars; fall back to an open AP if somehow shorter.
+         const bool secured = apPassword.length() >= WIFI_AP_PASSWORD_MIN_LENGTH;
+-        WiFi.mode(WIFI_AP);
++        // With saved credentials keep the station interface alive (AP+STA) so
++        // loopApStaRetry() can keep trying the home network instead of staying in
++        // AP mode until the next power cycle.
++        apStaRetryEnabled = settings.getWifiSsid() != "" && settings.getWifiPassword() != "";
++        WiFi.mode(apStaRetryEnabled ? WIFI_AP_STA : WIFI_AP);
++        lastApStaRetry = millis();
+         WiFi.softAPConfig(WIFI_AP_IP, WIFI_AP_IP, WIFI_SUBNET_MASK);
+         WiFi.softAP(WIFI_AP_SSID, secured ? apPassword.c_str() : nullptr);
+         WiFi.setTxPower(WIFI_POWER_19_5dBm);
+@@ -485,17 +485,59 @@ void Controller::setupWifi() {
+     }
+ }
+ 
++void Controller::setupTime() {
++    configTzTime(resolve_timezone(settings.getTimezone()), NTP_SERVER);
++    setenv("TZ", resolve_timezone(settings.getTimezone()), 1);
++    tzset();
++    sntp_set_sync_mode(SNTP_SYNC_MODE_SMOOTH);
++    sntp_setservername(0, NTP_SERVER);
++    sntp_init();
++}
++
++void Controller::loopApStaRetry() {
++    if (!isApConnection || !apStaRetryEnabled || updating)
++        return;
++    const unsigned long now = millis();
++    if (now - lastApStaRetry < AP_STA_RETRY_INTERVAL_MS)
++        return;
++    lastApStaRetry = now;
++    // A station attempt makes the AP follow the home network's channel, which
++    // would drop anyone using the setup AP, and scanning costs radio airtime
++    // that BLE needs during a shot: only retry when the AP is unused and idle.
++    if (WiFi.softAPgetStationNum() > 0 || isActive())
++        return;
++    ESP_LOGI(LOG_TAG, "AP fallback: retrying station connect to %s", settings.getWifiSsid().c_str());
++    WiFi.begin(settings.getWifiSsid(), settings.getWifiPassword());
++}
++
++void Controller::recoverStaFromAp() {
++    ESP_LOGI(LOG_TAG, "AP fallback: station connected to %s with IP %s, stopping AP", settings.getWifiSsid().c_str(),
++             WiFi.localIP().toString().c_str());
++    isApConnection = false;
++    apStaRetryEnabled = false;
++    WiFi.softAPdisconnect(true); // AP+STA -> STA, station link stays up
++    WiFi.setAutoReconnect(true);
++    setupTime();
++}
++
+ void Controller::loop() {
+     // Act on WiFi link-state changes flagged by the (small-stack) event task here
+     // on the main loop. Disconnect before connect so a flap is ordered correctly.
+     if (wifiDisconnectedPending) {
+         wifiDisconnectedPending = false;
+-        pluginManager->trigger("controller:wifi:disconnect");
++        // In AP fallback a failed station retry is expected and the AP the web
++        // UI runs on is unaffected, so don't broadcast a network-down event.
++        if (!isApConnection)
++            pluginManager->trigger("controller:wifi:disconnect");
+     }
+     if (wifiConnectedPending) {
+         wifiConnectedPending = false;
++        if (isApConnection && WiFi.status() == WL_CONNECTED) {
++            recoverStaFromAp();
++        }
+         pluginManager->trigger("controller:wifi:connect", "AP", isApConnection ? 1 : 0);
+     }
++    loopApStaRetry();
+ 
+     warnings.loop();
+     pluginManager->loop();
+diff --git a/src/display/core/Controller.h b/src/display/core/Controller.h
+index 4ec8a45..2f3998d 100644
+--- a/src/display/core/Controller.h
++++ b/src/display/core/Controller.h
+@@ -155,6 +155,9 @@ class Controller {
+     // the legacy INFO characteristic contents (hardware/version/capabilities).
+     void onIncompatibleController(const String &infoJson);
+     void setupWifi();
++    void setupTime();
++    void loopApStaRetry();
++    void recoverStaFromAp();
+ 
+     // Functional methods
+     void updateControl();
+@@ -252,6 +255,11 @@ class Controller {
+     bool updating = false;
+     bool autotuning = false;
+     bool isApConnection = false;
++    // AP-fallback STA retry: when boot-time STA connect times out we run AP+STA and
++    // keep retrying the saved network, then drop the AP once the STA gets an IP.
++    bool apStaRetryEnabled = false;
++    unsigned long lastApStaRetry = 0;
++    static const unsigned long AP_STA_RETRY_INTERVAL_MS = 30000;
+     // WiFi up/down is signalled (flag only) from the Arduino WiFi event task and
+     // acted on in loop(): doing server/socket/mDNS start-stop in that small-stack
+     // callback corrupted the heap under load. See setupWifi() + loop().
+diff --git a/src/display/core/constants.h b/src/display/core/constants.h
+index aa23e38..61b0ac8 100644
+--- a/src/display/core/constants.h
++++ b/src/display/core/constants.h
+@@ -30,7 +30,7 @@
+ #define DEFAULT_HOME_ASSISTANT_TOPIC "homeassistant"
+ #define DEFAULT_STEAM_PUMP_PERCENTAGE 4.f
+ #define DEFAULT_STEAM_PUMP_CUTOFF 2.f
+-#define WIFI_CONNECT_ATTEMPTS 20
++#define WIFI_CONNECT_ATTEMPTS 40 // 20 s boot wait (was 10 s); AP fallback keeps retrying STA afterwards
+ 
+ #define DEFAULT_COMMUTATION_GAIN 0.7f
+ #define DEFAULT_CONVERGENCE_GAIN 1.0f
+diff --git a/src/display/plugins/WebUIPlugin.cpp b/src/display/plugins/WebUIPlugin.cpp
+index f46815e..1267a91 100644
+--- a/src/display/plugins/WebUIPlugin.cpp
++++ b/src/display/plugins/WebUIPlugin.cpp
+@@ -53,6 +53,12 @@ void WebUIPlugin::setup(Controller *_controller, PluginManager *_pluginManager)
+         OTA_DISPLAY_FIRMWARE, OTA_DISPLAY_FILESYSTEM, "board-firmware.bin");
+     pluginManager->on("controller:wifi:connect", [this](Event const &event) {
+         apMode = event.getInt("AP");
++        if (!apMode && dnsServer != nullptr) {
++            // Recovered from AP fallback to the home network: captive DNS no longer applies.
++            dnsServer->stop();
++            delete dnsServer;
++            dnsServer = nullptr;
++        }
+         start();
+     });
+     // Intentionally do NOT stop the server on a WiFi disconnect: the listen
+diff --git a/src/display/plugins/WifiStaWatchdogPlugin.cpp b/src/display/plugins/WifiStaWatchdogPlugin.cpp
+index df6aeaa..fd79307 100644
+--- a/src/display/plugins/WifiStaWatchdogPlugin.cpp
++++ b/src/display/plugins/WifiStaWatchdogPlugin.cpp
+@@ -30,7 +30,9 @@ void WifiStaWatchdogPlugin::loop() {
+     // AP-fallback mode is its own world; setupWifi() lifted us here at boot
+     // and there is no STA to recover.  Skip rather than thrash WiFi.begin().
+     const wifi_mode_t mode = WiFi.getMode();
+-    if (mode == WIFI_MODE_AP || mode == WIFI_MODE_NULL)
++    // AP+STA is the AP fallback with a station kept for retries; Controller's
++    // loopApStaRetry() paces those, so don't fight it here.
++    if (mode == WIFI_MODE_AP || mode == WIFI_MODE_APSTA || mode == WIFI_MODE_NULL)
+         return;
+ 
+     const unsigned long now = millis();

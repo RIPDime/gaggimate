@@ -1,0 +1,126 @@
+# Builds the GaggiMate *display* firmware from the upstream v1.9.0 release plus
+# the patches in patches/, and publishes the files needed for a USB flash
+# (firmware.bin @ 0x10000, boot_app0.bin @ 0xe000) as a GitHub prerelease.
+# v1.9.0 is the base so it stays compatible with the controller (protocol 5).
+# Run manually: Actions tab -> "Build Display Firmware" -> Run workflow.
+name: Build Display Firmware
+
+on:
+  workflow_dispatch:
+    inputs:
+      label:
+        description: "Version suffix shown on the device (v1.9.0-<label>)"
+        required: true
+        default: "wifi1"
+
+permissions:
+  contents: write
+
+env:
+  BASE_REF: v1.9.0
+
+jobs:
+  build-display:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout fork (patches)
+        uses: actions/checkout@v4
+        with:
+          path: fork
+
+      - name: Checkout upstream ${{ env.BASE_REF }}
+        uses: actions/checkout@v4
+        with:
+          repository: jniebuhr/gaggimate
+          ref: ${{ env.BASE_REF }}
+          path: fw
+
+      - name: Apply patches and tag version
+        working-directory: fw
+        run: |
+          git config user.name  "gaggimate-fork-build"
+          git config user.email "build@users.noreply.github.com"
+          for p in ../fork/patches/*.patch; do
+            echo "Applying $p"
+            git apply --verbose --ignore-whitespace "$p"
+          done
+          git commit -qam "Fork patches on ${BASE_REF}"
+          VERSION="${BASE_REF}-${{ inputs.label }}"
+          git tag -f "$VERSION"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          git describe --tags
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # Same as scripts/build_webui.sh, but skipping install scripts: sharp
+      # (icon generation only) downloads libvips at install time and times out.
+      - name: Build and embed web UI
+        working-directory: fw
+        run: |
+          mkdir -p data/p
+          cd web
+          npm ci --ignore-scripts
+          npm rebuild esbuild
+          npm run build
+          gzip -f dist/assets/*.js
+          gzip -f dist/assets/*.css
+          gzip -f dist/*.html
+          cd ..
+          python3 scripts/embed_webui.py --src web/dist --out src/display/webassets
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Cache PlatformIO
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.platformio/.cache
+            ~/.platformio/packages
+            ~/.platformio/platforms
+          key: pio-${{ hashFiles('fw/platformio.ini') }}
+          restore-keys: pio-
+
+      - name: Install PlatformIO
+        run: pip install --upgrade platformio
+
+      - name: Build display firmware (with retries for downloads)
+        working-directory: fw
+        run: |
+          for i in 1 2 3; do
+            pio run -e display && exit 0
+            echo "Build failed (attempt $i), retrying in 30s..."
+            sleep 30
+          done
+          exit 1
+
+      - name: Collect flash files
+        run: |
+          mkdir -p out
+          cp fw/.pio/build/display/firmware.bin "out/display-firmware-${VERSION}.bin"
+          BOOT_APP0=$(find ~/.platformio/packages -path '*framework-arduinoespressif32/tools/partitions/boot_app0.bin' | head -1)
+          cp "$BOOT_APP0" out/boot_app0.bin
+          cd out && sha256sum *.bin > SHA256SUMS.txt && ls -la && cat SHA256SUMS.txt
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: display-firmware-${{ env.VERSION }}
+          path: out/*
+
+      - name: Publish prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="display-${VERSION}-${{ github.run_number }}"
+          gh release create "$TAG" out/* \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
+            --title "Display firmware ${VERSION} (#${{ github.run_number }})" \
+            --notes "Display-only firmware: upstream ${BASE_REF} + fork patches. USB flash: boot_app0.bin @ 0xe000, display-firmware-*.bin @ 0x10000. Do NOT erase flash. Controller stays on ${BASE_REF}." \
+            --prerelease
