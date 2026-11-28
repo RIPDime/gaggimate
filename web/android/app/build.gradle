@@ -27,6 +27,16 @@ android {
         }
     }
     signingConfigs {
+        // Fork: sign debug builds with a committed key so CI builds install over each other.
+        debug {
+            def tabletKey = rootProject.file('tablet-debug.keystore')
+            if (tabletKey.exists()) {
+                storeFile tabletKey
+                storePassword 'android'
+                keyAlias 'androiddebugkey'
+                keyPassword 'android'
+            }
+        }
         release {
             if (releaseStoreFile) {
                 storeFile file(releaseStoreFile)
