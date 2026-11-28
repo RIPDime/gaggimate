@@ -18,4 +18,9 @@ protocol: v1.9.0 = 5, v1.10.0 = 16), or the display shows "Version mismatch".
   home-network station so the tablet at the machine connects directly. Home link
   retries stay on the known channel/BSSID so the AP never hops channels.
   (`WIFI_ALWAYS_ON_AP` in constants.h.)
+- `50-early-ap` — remember the home channel/BSSID in NVS ("forkwifi") and on boot
+  start the AP first on that channel, then join the home network pinned to it
+  (no scan; full scan only if that fails). Boot-fallback retries also stay on the
+  known channel (scan at most every 5 min). The tablet gets its AP back a few
+  seconds after power-on.
 - `display-wifi-ap-retry-v1.9.0.patch` — old v1.9.0 build, kept for reference.
