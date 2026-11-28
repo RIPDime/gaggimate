@@ -12,113 +12,225 @@ function randomId() {
     .substr(2, 10);
 }
 
+// Reconnect policy. The app already drops its sockets whenever it is in the
+// background (screen off included, see app/lifecycle.js), so retries only run
+// while the app is on screen. A failed attempt against a LAN host is a single
+// short TCP handshake, so retrying quickly costs very little; after a while
+// without the machine we still slow down, and any resume, network change or tap
+// on "Reconnect" retries immediately.
+const FAST_RETRY_MS = 1000; // first couple of minutes after losing the machine
+const FAST_RETRY_WINDOW_MS = 2 * 60 * 1000;
+const SLOW_RETRY_MS = 5000; // machine probably switched off: back off a little
+const CONNECT_TIMEOUT_MS = 4000; // an attempt that hasn't opened by now is abandoned
+// The machine sends evt:status every 500 ms; silence means the link (or the
+// machine's main loop) is stuck. Show it quickly, but only tear the socket down
+// after a longer gap so a briefly busy machine isn't flooded with reconnects.
+const STALE_SHOW_MS = 2500;
+const STALE_RECONNECT_MS = 15000;
+
+// Link health of the primary (dashboard) connection, for the on-screen indicator.
+// state: 'connecting' | 'open' | 'waiting' (between attempts) | 'closed' (app in background)
+export const connectionHealth = signal({
+  state: 'connecting',
+  staleMs: 0,
+  nextRetryAt: 0,
+  disconnectedSince: 0,
+});
+
 export default class ApiService {
   socket = null;
   listeners = {};
   reconnectAttempts = 0;
-  maxReconnectDelay = 30000; // Maximum delay of 30 seconds
-  baseReconnectDelay = 1000; // Start with 1 second delay
   reconnectTimeout = null;
-  isConnecting = false;
+  connectTimeout = null;
+  healthTimer = null;
+  lastMessageAt = 0;
+  disconnectedSince = 0;
 
   // socketUrl/state let extra instances watch other machines without touching the dashboard's state.
   constructor({ socketUrl = null, state = machine } = {}) {
     this.socketUrl = socketUrl;
     this.state = state;
+    this.health = socketUrl == null ? connectionHealth : null;
     this.closed = false;
-    console.log('Established websocket connection');
+    this._onOnline = () => this.reconnectNow();
+    this._onVisible = () => {
+      if (document.visibilityState === 'visible' && !this._isOpen()) this.reconnectNow();
+    };
+    window.addEventListener('online', this._onOnline);
+    document.addEventListener('visibilitychange', this._onVisible);
     this.connect();
+  }
+
+  _isOpen() {
+    return this.socket && this.socket.readyState === WebSocket.OPEN;
+  }
+
+  _setHealth(patch) {
+    if (!this.health) return;
+    const cur = this.health.value;
+    if (Object.keys(patch).every(k => cur[k] === patch[k])) return;
+    this.health.value = { ...cur, ...patch };
   }
 
   // Disconnects without scheduling reconnects until reopen().
   close() {
     this.closed = true;
     clearTimeout(this.reconnectTimeout);
-    this.socket?.close();
+    clearTimeout(this.connectTimeout);
+    this._stopHealthTimer();
+    const sock = this.socket;
+    this.socket = null;
+    sock?.close();
+    this._markDisconnected();
+    this._setHealth({ state: 'closed', staleMs: 0, nextRetryAt: 0 });
   }
 
   reopen() {
     this.closed = false;
+    this.reconnectNow();
+  }
+
+  // Skips any pending wait and tries right away (resume, network change, Reconnect button).
+  reconnectNow() {
+    if (this.closed) return;
+    if (this._isOpen() && Date.now() - this.lastMessageAt < STALE_SHOW_MS) return;
     this.reconnectAttempts = 0;
+    this.disconnectedSince = this.disconnectedSince || Date.now();
     this.connect();
   }
 
-  async connect() {
-    if (this.isConnecting) return;
-    this.isConnecting = true;
+  connect() {
+    if (this.closed) return;
+    clearTimeout(this.reconnectTimeout);
+    clearTimeout(this.connectTimeout);
 
+    // Detach the previous socket first so its late close/error events can't
+    // trigger a second reconnect that would kill the new socket.
+    const old = this.socket;
+    this.socket = null;
+    if (old) old.close();
+
+    const wsProtocol = window.location.protocol === 'https:' ? 'wss://' : 'ws://';
+    const socketUrl =
+      this.socketUrl ?? (isApp ? machineSocketUrl() : `${wsProtocol}${window.location.host}/ws`);
+    // In the app there's nothing to connect to until a machine has been set up.
+    if (!socketUrl) return;
+
+    let sock;
     try {
-      if (this.socket) {
-        this.socket.close();
-      }
-
-      const wsProtocol = window.location.protocol === 'https:' ? 'wss://' : 'ws://';
-      const socketUrl =
-        this.socketUrl ?? (isApp ? machineSocketUrl() : `${wsProtocol}${window.location.host}/ws`);
-      // In the app there's nothing to connect to until a machine has been set up.
-      if (!socketUrl) return;
-      this.socket = new WebSocket(socketUrl);
-
-      this.socket.addEventListener('message', this._onMessage.bind(this));
-      this.socket.addEventListener('close', this._onClose.bind(this));
-      this.socket.addEventListener('error', this._onError.bind(this));
-      this.socket.addEventListener('open', this._onOpen.bind(this));
+      sock = new WebSocket(socketUrl);
     } catch (error) {
       console.error('WebSocket connection error:', error);
       this._scheduleReconnect();
-    } finally {
-      this.isConnecting = false;
+      return;
     }
+    this.socket = sock;
+    this._setHealth({ state: 'connecting', nextRetryAt: 0 });
+
+    sock.addEventListener('message', event => {
+      if (sock === this.socket) this._onMessage(event);
+    });
+    sock.addEventListener('open', () => {
+      if (sock === this.socket) this._onOpen();
+    });
+    sock.addEventListener('close', () => {
+      if (sock === this.socket) this._onClose();
+    });
+    sock.addEventListener('error', error => {
+      if (sock !== this.socket) return;
+      console.error('WebSocket error:', error);
+      sock.close();
+    });
+
+    // Android can sit on a dead TCP handshake for a long time; give up and retry.
+    this.connectTimeout = setTimeout(() => {
+      if (sock === this.socket && sock.readyState === WebSocket.CONNECTING) {
+        console.log('WebSocket connect timed out');
+        this.socket = null;
+        sock.close();
+        this._onClose();
+      }
+    }, CONNECT_TIMEOUT_MS);
   }
 
   _onOpen() {
     console.log('WebSocket connected successfully');
+    clearTimeout(this.connectTimeout);
     this.reconnectAttempts = 0;
+    this.disconnectedSince = 0;
+    this.lastMessageAt = Date.now();
+    this._startHealthTimer();
+    this._setHealth({ state: 'open', staleMs: 0, nextRetryAt: 0, disconnectedSince: 0 });
     this.state.value = {
       ...this.state.value,
       connected: true,
     };
   }
 
-  _onClose() {
-    console.log('WebSocket connection closed');
+  _markDisconnected() {
+    if (!this.state.value.connected) return;
     this.state.value = {
       ...this.state.value,
       connected: false,
       // scan:complete can't arrive on a dead socket, so don't leave the spinner latched.
       scale: { ...machine.value.scale, scanning: false },
     };
-    this._scheduleReconnect();
   }
 
-  _onError(error) {
-    console.error('WebSocket error:', error);
-    if (this.socket) {
-      this.socket.close();
-    }
+  _onClose() {
+    console.log('WebSocket connection closed');
+    clearTimeout(this.connectTimeout);
+    this._stopHealthTimer();
+    this.socket = null;
+    this._markDisconnected();
+    this._scheduleReconnect();
   }
 
   _scheduleReconnect() {
     if (this.closed) return;
-    if (this.reconnectTimeout) {
-      clearTimeout(this.reconnectTimeout);
-    }
-
-    // Calculate delay with exponential backoff
-    const delay = Math.min(
-      this.baseReconnectDelay * Math.pow(2, this.reconnectAttempts),
-      this.maxReconnectDelay,
-    );
-
-    console.log(`Scheduling reconnect attempt ${this.reconnectAttempts + 1} in ${delay}ms`);
-
+    clearTimeout(this.reconnectTimeout);
+    const now = Date.now();
+    if (!this.disconnectedSince) this.disconnectedSince = now;
+    const delay =
+      now - this.disconnectedSince < FAST_RETRY_WINDOW_MS ? FAST_RETRY_MS : SLOW_RETRY_MS;
+    this._setHealth({
+      state: 'waiting',
+      staleMs: 0,
+      nextRetryAt: now + delay,
+      disconnectedSince: this.disconnectedSince,
+    });
     this.reconnectTimeout = setTimeout(() => {
       this.reconnectAttempts++;
       this.connect();
     }, delay);
   }
 
+  _startHealthTimer() {
+    this._stopHealthTimer();
+    this.healthTimer = setInterval(() => {
+      if (!this._isOpen()) return;
+      const silence = Date.now() - this.lastMessageAt;
+      if (silence >= STALE_RECONNECT_MS) {
+        console.log(`No data for ${silence} ms, reconnecting`);
+        this.disconnectedSince = Date.now();
+        this.connect();
+        return;
+      }
+      // Whole seconds only, so the indicator re-renders at most once a second.
+      this._setHealth({
+        staleMs: silence >= STALE_SHOW_MS ? Math.floor(silence / 1000) * 1000 : 0,
+      });
+    }, 500);
+  }
+
+  _stopHealthTimer() {
+    clearInterval(this.healthTimer);
+    this.healthTimer = null;
+  }
+
   _onMessage(event) {
+    this.lastMessageAt = Date.now();
     let message;
     try {
       message = JSON.parse(event.data);

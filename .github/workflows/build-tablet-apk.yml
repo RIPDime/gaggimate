@@ -99,6 +99,13 @@ jobs:
           }
           EOF
 
+      # Sign every build with the same committed debug key so a new APK installs
+      # over the previous one (otherwise Android refuses: "App not installed").
+      - name: Use fixed debug signing key
+        run: |
+          mkdir -p ~/.android
+          cp web/android/tablet-debug.keystore ~/.android/debug.keystore
+
       - name: Build debug APK (with retries)
         working-directory: web/android
         run: |
